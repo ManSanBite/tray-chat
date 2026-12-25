@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>TrayChat</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --mine: #0b5cad; --theirs: color-mix(in srgb, CanvasText 10%, Canvas); }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; }
+  input, textarea, button, .button { min-height: 44px; font: inherit; border-radius: 12px; }
+  button, .button { border: 0; padding: 10px 16px; background: var(--mine); color: #fff; transition: transform 120ms; }
+  button:active, .button:active { transform: scale(.96); }
+  input, textarea { padding: 10px 12px; border: 1px solid GrayText; }
+
+  #pair { display: grid; gap: 16px; max-width: 360px; margin: 0 auto; padding: 48px 24px; }
+  #pair h1, #pair p { margin: 0; }
+  #pair h1 { font-size: 24px; }
+  #pair label { display: grid; gap: 6px; }
+  #pair p[role] { min-height: 3em; }
+
+  #chat { display: flex; flex-direction: column; height: 100dvh; }
+  #list { flex: 1; overflow-y: auto; margin: 0; padding: 12px; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+  #list > :first-child { margin-top: auto; }
+  #list li { max-width: 80%; align-self: flex-start; }
+  #list li.mine { align-self: flex-end; }
+  #list button { padding: 10px 14px; border-radius: 14px; background: var(--theirs); color: CanvasText; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #list .mine button { background: var(--mine); color: #fff; }
+  #list a { display: block; }
+  #list img { display: block; max-width: 100%; height: auto; border-radius: 14px; }
+  #note { margin: 0; padding: 0 12px; min-height: 1.4em; font-size: 14px; }
+  #send { display: flex; gap: 8px; align-items: flex-end; padding: 8px 12px 12px; }
+  #text { flex: 1; min-width: 0; resize: none; field-sizing: content; max-height: 40dvh; }
+  .button { position: relative; }
+  .button:focus-within { outline: 2px solid; outline-offset: 2px; }
+  #photo { position: absolute; inset: 0; opacity: 0; width: 100%; }
+</style>
+</head>
+<body>
+
+<form id="pair" hidden>
+  <h1>Pair with your PC</h1>
+  <p>On the PC, right-click the chat icon by the clock and choose Pair phone.</p>
+  <label>Code shown on the PC
+    <input id="code" inputmode="numeric" autocomplete="off" maxlength="7" required>
+  </label>
+  <button>Pair</button>
+  <p id="pairNote" role="alert"></p>
+</form>
+
+<main id="chat" hidden>
+  <ol id="list"></ol>
+  <p id="note" role="status"></p>
+  <form id="send">
+    <label class="button">Photo<input id="photo" type="file" accept="image/*" multiple></label>
+    <textarea id="text" rows="1" aria-label="Message" enterkeyhint="send"></textarea>
+    <button>Send</button>
+  </form>
+</main>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const list = $('list'), text = $('text');
+let events, heard, state = '', noteTimer;
+
+function connect() {
+  events?.close();
+  heard = Date.now();
+  events = new EventSource('/events');
+  events.onopen = () => { show(true); setState('Connected to your PC'); };
+  events.onmessage = e => { heard = Date.now(); add(JSON.parse(e.data)); };
+  events.addEventListener('ping', () => heard = Date.now());
+  // Closed means the PC answered "not paired". A dropped connection is retried by the browser.
+  events.onerror = () => events.readyState === EventSource.CLOSED ? show(false) : setState('Reconnecting to your PC\u2026');
+}
+
+function show(paired) {
+  $('pair').hidden = paired;
+  $('chat').hidden = !paired;
+}
+
+// The PC pings every 10 seconds. Silence means the connection died without the browser noticing, as after sleep.
+const reconnectIfSilent = () => { if (!document.hidden && Date.now() - heard > 25000) connect(); };
+setInterval(reconnectIfSilent, 5000);
+document.addEventListener('visibilitychange', reconnectIfSilent);
+addEventListener('online', connect);
+
+function setState(value) {
+  state = value;
+  if (!noteTimer) $('note').textContent = state;
+}
+
+function say(value, time) {
+  clearTimeout(noteTimer);
+  $('note').textContent = value;
+  noteTimer = setTimeout(() => { noteTimer = 0; $('note').textContent = state; }, time);
+}
+
+// Every reconnect sends all messages again, so skip the ones already here.
+function add(m) {
+  if ($(m.id)) return;
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+  const item = document.createElement('li');
+  item.id = m.id;
+  item.className = m.phone ? 'mine' : '';
+  if (m.w) {
+    const link = document.createElement('a'), image = new Image(m.w, m.h);
+    link.href = '/photo/' + m.id;
+    link.target = '_blank';
+    image.src = '/thumb/' + m.id;
+    image.alt = 'Photo';
+    link.append(image);
+    item.append(link);
+  } else {
+    const button = document.createElement('button');
+    button.textContent = m.text;
+    button.onclick = () => copy(m.text);
+    item.append(button);
+  }
+  list.append(item);
+  while (list.children.length > 50) list.firstElementChild.remove();
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+// Keeps the newest message visible when the keyboard opens.
+addEventListener('resize', () => list.scrollTop = list.scrollHeight);
+
+// navigator.clipboard only exists on https pages, and this one is plain http from the PC.
+function copy(value) {
+  const area = document.createElement('textarea');
+  area.value = value;
+  area.readOnly = true;
+  area.style = 'position:fixed;opacity:0';
+  document.body.append(area);
+  area.select();
+  const copied = document.execCommand('copy');
+  area.remove();
+  say(copied ? 'Copied' : "Couldn't copy", 1500);
+}
+
+async function post(path, body, timeout) {
+  let reply;
+  try { reply = await fetch(path, { method: 'POST', body, signal: AbortSignal.timeout(timeout) }); }
+  catch { throw new Error("Can't reach your PC."); }
+  if (!reply.ok) throw new Error(await reply.text());
+}
+
+$('pair').onsubmit = async e => {
+  e.preventDefault();
+  $('pairNote').textContent = '';
+  try {
+    await post('/pair', $('code').value.replace(/\D/g, ''), 10000);
+    $('code').value = '';
+    connect();
+  } catch (error) { $('pairNote').textContent = error.message; }
+};
+
+async function sendText() {
+  const value = text.value;
+  if (!value.trim()) return;
+  text.value = '';
+  try { await post('/text', value, 10000); }
+  catch (error) {
+    text.value = [value, text.value].filter(Boolean).join('\n');
+    say('Not sent. ' + error.message, 5000);
+  }
+}
+$('send').onsubmit = e => { e.preventDefault(); sendText(); };
+text.onbeforeinput = e => {
+  if (e.inputType !== 'insertLineBreak') return;
+  e.preventDefault();
+  sendText();
+};
+
+$('photo').onchange = async e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  let problem = '';
+  for (const file of files) {
+    say('Sending photo\u2026', 120000);
+    try { await post('/photo', await readable(file), 120000); }
+    catch (error) { problem = 'Photo not sent. ' + error.message; }
+  }
+  say(problem || 'Sent', problem ? 5000 : 1500);
+};
+
+// The PC reads JPG, PNG and GIF. Chrome converts anything else it can open, such as WebP.
+async function readable(file) {
+  if (/^image\/(jpeg|png|gif)$/.test(file.type)) return file;
+  let bitmap;
+  try { bitmap = await createImageBitmap(file); }
+  catch { throw new Error("Chrome can't open this kind of picture."); }
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+  canvas.getContext('2d').drawImage(bitmap, 0, 0);
+  return canvas.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+}
+
+connect();
+</script>
+</body>
+</html>
