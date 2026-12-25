@@ -15,22 +15,25 @@
   button:active, .button:active { transform: scale(.96); }
   input, textarea { padding: 10px 12px; border: 1px solid GrayText; }
 
-  #pair { display: grid; gap: 16px; max-width: 360px; margin: 0 auto; padding: 48px 24px; }
-  #pair h1, #pair p { margin: 0; }
-  #pair h1 { font-size: 24px; }
+  #pair, #setup { display: grid; gap: 16px; max-width: 360px; margin: 0 auto; padding: 48px 24px; }
+  h1, p { margin: 0; }
+  h1 { font-size: 24px; }
   #pair label { display: grid; gap: 6px; }
   #pair p[role] { min-height: 3em; }
 
   #chat { display: flex; flex-direction: column; height: 100dvh; }
+  #offer { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--theirs); }
+  #offer button { flex: none; }
   #list { flex: 1; overflow-y: auto; margin: 0; padding: 12px; list-style: none; display: flex; flex-direction: column; gap: 8px; }
   #list > :first-child { margin-top: auto; }
   #list li { max-width: 80%; align-self: flex-start; }
   #list li.mine { align-self: flex-end; }
-  #list button { padding: 10px 14px; border-radius: 14px; background: var(--theirs); color: CanvasText; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
-  #list .mine button { background: var(--mine); color: #fff; }
+  #list button, #list p { padding: 8px 12px; border: 2px solid transparent; border-radius: 14px; background: var(--theirs); color: CanvasText; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #list .mine button, #list .mine p { background: var(--mine); color: #fff; }
+  #list .waiting button { background: Canvas; color: CanvasText; border-color: color-mix(in srgb, var(--mine), CanvasText 35%); }
   #list a { display: block; }
   #list img { display: block; max-width: 100%; height: auto; border-radius: 14px; }
-  #note { margin: 0; padding: 0 12px; min-height: 1.4em; font-size: 14px; }
+  #note { padding: 0 12px; min-height: 1.4em; font-size: 14px; }
   #send { display: flex; gap: 8px; align-items: flex-end; padding: 8px 12px 12px; }
   #text { flex: 1; min-width: 0; resize: none; field-sizing: content; max-height: 40dvh; }
   .button { position: relative; }
@@ -50,7 +53,16 @@
   <p id="pairNote" role="alert"></p>
 </form>
 
+<section id="setup" hidden>
+  <h1>Connect this&nbsp;page to&nbsp;your&nbsp;PC</h1>
+  <p>On your home Wi-Fi, open the address TrayChat shows on your PC. Then tap "Use it away from home" there.</p>
+</section>
+
 <main id="chat" hidden>
+  <div id="offer" hidden>
+    This page only works on your home Wi-Fi.
+    <button type="button">Use it away from home</button>
+  </div>
   <ol id="list"></ol>
   <p id="note" role="status"></p>
   <form id="send">
@@ -61,34 +73,61 @@
 </main>
 
 <script type="module">
+// The same page works in two places. The PC serves it on the home network. The copy on the internet reaches the PC
+// directly when it can, which is faster and brings the photos, and through the Firebase database when it can't.
+const INTERNET_COPY = 'https://mansanbite.github.io/tray-chat/app/phone.html';
+const away = location.protocol === 'https:';
+
 const $ = id => document.getElementById(id);
+const show = id => ['pair', 'setup', 'chat'].forEach(name => $(name).hidden = name !== id);
 const list = $('list'), text = $('text');
-let events, heard, state = '', noteTimer;
+let pc = '', key = ''; // where the PC is and what lets us in; the PC's own page needs neither
+let events, heard, attempt, direct = false, state = '', noteTimer;
 
-function connect() {
+const onPc = path => pc + path + key;
+
+async function connect() {
   events?.close();
+  attempt?.abort();
+  const { signal } = attempt = new AbortController();
   heard = Date.now();
-  events = new EventSource('/events');
-  events.onopen = () => { show(true); setState('Connected to your PC'); };
-  events.onmessage = e => { heard = Date.now(); add(JSON.parse(e.data)); };
+  direct = false;
+  showState();
+  if (away && !(pc && await isMyPc(signal))) return;
+  events = new EventSource(onPc('/events'));
+  events.onopen = () => {
+    direct = true;
+    show('chat');
+    showState();
+    if (!away) offerAway();
+  };
+  events.onmessage = e => { heard = Date.now(); add(JSON.parse(e.data), true); };
   events.addEventListener('ping', () => heard = Date.now());
-  // Closed means the PC answered "not paired". A dropped connection is retried by the browser.
-  events.onerror = () => events.readyState === EventSource.CLOSED ? show(false) : setState('Reconnecting to your PC\u2026');
+  events.onerror = () => {
+    direct = false;
+    // The phone may be on another network now, so the internet copy checks again that it is its own PC (see isMyPc).
+    if (away) { events.close(); heard = 0; }
+    // Closed means the PC answered "not paired". A dropped connection is retried by the browser.
+    else if (events.readyState === EventSource.CLOSED) show('pair');
+    showState();
+  };
 }
 
-function show(paired) {
-  $('pair').hidden = paired;
-  $('chat').hidden = !paired;
+// The PC pings every 10 seconds and Firebase every 30. Silence means the connection died without the browser noticing, as after sleep.
+// Away from home the PC gets a new try every minute, which also leaves time to answer Chrome's question about the local network.
+function reconnectIfSilent() {
+  if (document.hidden) return;
+  if (Date.now() - heard > (direct || !away ? 25000 : 60000)) connect();
+  if (room && Date.now() - cloudHeard > 45000) openCloud();
 }
-
-// The PC pings every 10 seconds. Silence means the connection died without the browser noticing, as after sleep.
-const reconnectIfSilent = () => { if (!document.hidden && Date.now() - heard > 25000) connect(); };
 setInterval(reconnectIfSilent, 5000);
 document.addEventListener('visibilitychange', reconnectIfSilent);
-addEventListener('online', connect);
+addEventListener('online', () => { connect(); if (room) openCloud(); });
 
-function setState(value) {
-  state = value;
+function showState() {
+  state = direct ? 'Connected to your PC'
+    : cloud?.readyState !== EventSource.OPEN ? 'Connecting\u2026'
+    : list.querySelector('.waiting') ? 'Waiting for your PC\u2026' : 'Connected over the internet';
   if (!noteTimer) $('note').textContent = state;
 }
 
@@ -98,28 +137,31 @@ function say(value, time) {
   noteTimer = setTimeout(() => { noteTimer = 0; $('note').textContent = state; }, time);
 }
 
-// Every reconnect sends all messages again, so skip the ones already here.
-function add(m) {
-  if ($(m.id)) return;
+// Messages can come from the PC and from the database, and every reconnect sends all of them again, so skip the ones already here.
+// Only the PC has the photos. One that came through the database is replaced once the PC sends it.
+function add(m, fromPc) {
+  const id = String(m.id), old = $(id);
+  if (old && !(fromPc && old.className.includes('missing'))) return;
   const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   const item = document.createElement('li');
-  item.id = m.id;
-  item.className = m.phone ? 'mine' : '';
-  if (m.w) {
+  item.id = id;
+  item.className = (m.phone ? 'mine ' : '') + (m.waiting ? 'waiting' : m.w && !fromPc ? 'missing' : '');
+  if (m.w && fromPc) {
     const link = document.createElement('a'), image = new Image(m.w, m.h);
-    link.href = '/photo/' + m.id;
+    link.href = onPc('/photo/' + id);
     link.target = '_blank';
-    image.src = '/thumb/' + m.id;
+    image.src = onPc('/thumb/' + id);
     image.alt = 'Photo';
     link.append(image);
     item.append(link);
   } else {
-    const button = document.createElement('button');
-    button.textContent = m.text;
-    button.onclick = () => copy(m.text);
-    item.append(button);
+    const bubble = document.createElement(m.w ? 'p' : 'button');
+    bubble.textContent = m.w ? 'Photo. It shows up here on your home Wi-Fi.' : m.text;
+    if (!m.w) bubble.onclick = () => copy(m.text);
+    item.append(bubble);
   }
-  list.append(item);
+  if (old) old.replaceWith(item);
+  else list.insertBefore(item, [...list.children].find(other => other.id > id) ?? null); // "in/..." sorts after every number
   while (list.children.length > 50) list.firstElementChild.remove();
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
@@ -127,7 +169,7 @@ function add(m) {
 // Keeps the newest message visible when the keyboard opens.
 addEventListener('resize', () => list.scrollTop = list.scrollHeight);
 
-// navigator.clipboard only exists on https pages, and this one is plain http from the PC.
+// navigator.clipboard only exists on https pages, and the PC serves this one over plain http.
 function copy(value) {
   const area = document.createElement('textarea');
   area.value = value;
@@ -142,7 +184,7 @@ function copy(value) {
 
 async function post(path, body, timeout) {
   let reply;
-  try { reply = await fetch(path, { method: 'POST', body, signal: AbortSignal.timeout(timeout) }); }
+  try { reply = await fetch(onPc(path), { method: 'POST', body, signal: AbortSignal.timeout(timeout) }); }
   catch { throw new Error("Can't reach your PC."); }
   if (!reply.ok) throw new Error(await reply.text());
 }
@@ -161,7 +203,7 @@ async function sendText() {
   const value = text.value;
   if (!value.trim()) return;
   text.value = '';
-  try { await post('/text', value, 10000); }
+  try { await (away ? sendAway(value) : post('/text', value, 10000)); }
   catch (error) {
     text.value = [value, text.value].filter(Boolean).join('\n');
     say('Not sent. ' + error.message, 5000);
@@ -174,13 +216,18 @@ text.onbeforeinput = e => {
   sendText();
 };
 
+$('photo').onclick = e => {
+  if (direct || !away) return;
+  e.preventDefault();
+  say('Photos need your home Wi-Fi.', 4000);
+};
 $('photo').onchange = async e => {
   const files = [...e.target.files];
   e.target.value = '';
   let problem = '';
   for (const file of files) {
     say('Sending photo\u2026', 120000);
-    try { await post('/photo', await readable(file), 120000); }
+    try { await post('/photo', new Blob([await readable(file)]), 120000); } // without a type, so the browser doesn't ask the PC for permission first
     catch (error) { problem = 'Photo not sent. ' + error.message; }
   }
   say(problem || 'Sent', problem ? 5000 : 1500);
@@ -197,7 +244,114 @@ async function readable(file) {
   return canvas.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
 }
 
-connect();
+// Hands the internet copy of this page what it needs, once the PC has a backup.
+async function offerAway() {
+  const setup = await fetch('/away').then(reply => reply.ok ? reply.text() : '', () => '');
+  $('offer').hidden = !setup;
+  $('offer').querySelector('button').onclick = () => {
+    const page = open(INTERNET_COPY);
+    addEventListener('message', e => { if (e.source === page) page.postMessage(setup, new URL(INTERNET_COPY).origin); });
+  };
+}
+
+// ---- Only used by the internet copy. Relay.cs has the PC's half and describes what is where in the database.
+
+const HMAC = { name: 'HMAC', hash: 'SHA-256' };
+const bytes = value => new TextEncoder().encode(value);
+const toText = data => btoa(Array.from(new Uint8Array(data), b => String.fromCharCode(b)).join('')).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+const fromText = value => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+let room = '', cloud, cloudHeard, sealing, checking, queue = Promise.resolve();
+
+// Sealing and unsealing take a moment, so things wait here for the one before them.
+const inOrder = work => queue = queue.then(work).catch(console.error);
+
+async function start(setup) {
+  if (!setup) return show('setup');
+  show('chat');
+  const [database, secret] = setup.split(' ');
+  const root = await crypto.subtle.importKey('raw', fromText(secret), HMAC, false, ['sign']);
+  const derive = name => crypto.subtle.sign('HMAC', root, bytes(name));
+  sealing = await crypto.subtle.importKey('raw', await derive('seal'), 'AES-CBC', false, ['encrypt', 'decrypt']);
+  checking = await crypto.subtle.importKey('raw', await derive('check'), HMAC, false, ['sign', 'verify']);
+  key = '?' + toText(await derive('key'));
+  room = database + '/' + toText(await derive('room'));
+  pc = '';
+  openCloud();
+}
+
+const isSigned = (signature, value) => crypto.subtle.verify('HMAC', checking, fromText(signature), bytes(value));
+
+async function seal(path, value) {
+  const iv = crypto.getRandomValues(new Uint8Array(16));
+  const body = toText(iv) + '.' + toText(await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, sealing, bytes(value)));
+  return body + '.' + toText(await crypto.subtle.sign('HMAC', checking, bytes(path + '\n' + body)));
+}
+
+async function unseal(path, value) {
+  const [iv, body, signature] = value.split('.');
+  if (!await isSigned(signature, path + '\n' + iv + '.' + body)) throw new Error('Not from your PC.');
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: fromText(iv) }, sealing, fromText(body)));
+}
+
+// On another network something else can have the PC's address, so it has to prove that it knows the secret before it gets anything.
+async function isMyPc(signal) {
+  const question = toText(crypto.getRandomValues(new Uint8Array(16)));
+  try {
+    const reply = await fetch(pc + '/hello?' + question, { signal });
+    return await isSigned(await reply.text(), 'hello/' + question) && !signal.aborted;
+  } catch { return false; }
+}
+
+function openCloud() {
+  cloud?.close();
+  cloudHeard = Date.now();
+  cloud = new EventSource(room + '.json');
+  cloud.onopen = cloud.onerror = showState;
+  cloud.addEventListener('keep-alive', () => cloudHeard = Date.now());
+  for (const type of ['put', 'patch']) cloud.addEventListener(type, e => inOrder(() => receive(e)));
+}
+
+// A change is a path with either one value or a whole tree below it.
+const values = (path, data) => data && typeof data === 'object'
+  ? Object.entries(data).flatMap(([name, value]) => values(path ? path + '/' + name : name, value)) : [[path, data]];
+
+async function receive(e) {
+  if (e.target !== cloud) return;
+  cloudHeard = Date.now();
+  const { path, data } = JSON.parse(e.data), oldPc = pc;
+  const all = await Promise.all(values(path.slice(1), data).map(async ([at, value]) => [at, value && await unseal(at, value).catch(() => null)]));
+  if (path === '/' && e.type === 'put') { // everything there is, sent after each connect
+    pc = '';
+    list.querySelectorAll('.waiting').forEach(item => item.remove());
+  }
+  for (const [at, value] of all) {
+    if (at === 'pc') pc = value ?? '';
+    else if (at.startsWith('m/') && value) add(JSON.parse(value));
+    else if (at.startsWith('in/')) value ? add({ id: at, phone: true, waiting: true, text: value }) : $(at)?.remove();
+  }
+  show(pc ? 'chat' : 'setup'); // no PC there: another phone was paired since
+  if (pc !== oldPc || !direct && all.some(([at]) => at === 'pc')) connect(); // the PC also says where it is each time it starts
+  showState();
+}
+
+// shortcut: if the PC got the text but its answer was lost, as when leaving the Wi-Fi, it arrives twice; sending an id along would prevent that
+async function sendAway(value) {
+  if (value.length > 20000) throw new Error('That message is too long. The limit is 20,000 characters.');
+  if (direct) try { return await post('/text', value, 5000); } catch { }
+  const path = 'in/' + Date.now(), body = JSON.stringify(await seal(path, value));
+  const reply = await fetch(room + '/' + path + '.json?print=silent', { method: 'PUT', body, signal: AbortSignal.timeout(15000) }).catch(() => null);
+  if (!reply?.ok) throw new Error("Can't reach the internet.");
+}
+
+if (away) {
+  addEventListener('message', e => {
+    if (!/^http:\/\/(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.[\d.]+:\d+$/.test(e.origin)) return; // only a page from the home network may connect this one
+    if (e.data !== localStorage.setup) inOrder(() => start(localStorage.setup = e.data));
+    say('Ready. Keep this page with "Add to Home screen".', 10000);
+  });
+  opener?.postMessage('ready', '*');
+  inOrder(() => start(localStorage.setup));
+} else connect();
 </script>
 </body>
 </html>

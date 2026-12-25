@@ -1,5 +1,5 @@
 # Makes TrayChat start with Windows, lets the phone reach it, and starts it.
-# "Install TrayChat.cmd" runs this. Run it again after moving the folder.
+# "Install TrayChat.cmd" runs this. Run it again after an update or after moving the folder.
 $ErrorActionPreference = 'Stop'
 $powershell = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 
@@ -21,4 +21,10 @@ if (-not (Get-NetFirewallRule -DisplayName TrayChat -ErrorAction SilentlyContinu
     }
 }
 
+# A copy that is already running would go on with the old code.
+$old = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -like '*\TrayChat.ps1*'
+if ($old) {
+    Stop-Process -Id $old.ProcessId -Force
+    Wait-Process -Id $old.ProcessId -ErrorAction SilentlyContinue
+}
 Start-Process $link.FullName

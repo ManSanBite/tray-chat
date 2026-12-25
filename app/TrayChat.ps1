@@ -4,7 +4,7 @@ param([string]$Data = "$env:LOCALAPPDATA\TrayChat", [Net.IPAddress]$Address = '0
 
 Add-Type -AssemblyName System.Windows.Forms
 try {
-    Add-Type -Path "$PSScriptRoot\Store.cs", "$PSScriptRoot\Server.cs", "$PSScriptRoot\Window.cs" -ReferencedAssemblies System.Windows.Forms, System.Drawing -ErrorAction Stop
+    Add-Type -Path "$PSScriptRoot\Store.cs", "$PSScriptRoot\Server.cs", "$PSScriptRoot\Relay.cs", "$PSScriptRoot\Window.cs" -ReferencedAssemblies System.Windows.Forms, System.Drawing -ErrorAction Stop
     [TrayChat.Program]::Run($PSScriptRoot, $Data, $Address, $Port)
 } catch {
     [void][Windows.Forms.MessageBox]::Show("$_", 'TrayChat stopped')

@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -41,6 +42,7 @@ namespace TrayChat
     {
         readonly SynchronizationContext ui = new WindowsFormsSynchronizationContext();
         readonly NotifyIcon icon;
+        readonly MenuItem backup;
         readonly Store store;
         readonly Server server;
         ChatWindow window;
@@ -60,10 +62,12 @@ namespace TrayChat
                 {
                     new MenuItem("Open chat", delegate { Open(); }),
                     new MenuItem("Pair phone", delegate { Open(); window.StartPairing(); }),
+                    backup = new MenuItem("Internet backup", delegate { SwitchBackup(); }),
                     new MenuItem("Exit", delegate { icon.Dispose(); ExitThread(); })
                 }),
                 Visible = true
             };
+            icon.ContextMenu.Popup += delegate { backup.Checked = server.Backup != null; };
             icon.MouseClick += (s, e) =>
             {
                 if (e.Button != MouseButtons.Left) return;
@@ -72,7 +76,11 @@ namespace TrayChat
             };
             icon.BalloonTipClicked += delegate { Open(); };
             store.Added += m => ui.Post(delegate { ShowNew(m); }, null);
-            server.Changed += () => ui.Post(delegate { if (window != null) window.ShowStatus(); }, null);
+            server.Changed += () => ui.Post(delegate
+            {
+                if (window != null) window.ShowStatus();
+                else ReleaseMemory();
+            }, null);
             server.Start();
             if (!server.Paired) Open();
             ReleaseMemory();
@@ -97,7 +105,36 @@ namespace TrayChat
             window.Activate();
         }
 
-        // PowerShell's own start-up code and a closed window are not needed again, so their memory goes back to Windows.
+        // The address comes from the clipboard, because nobody types one like that.
+        void SwitchBackup()
+        {
+            const string Title = "TrayChat internet backup";
+            if (server.Backup != null)
+            {
+                if (MessageBox.Show("The internet backup is on, with this database:\n\n" + server.Backup.Database + "\n\nTurn it off?", Title, MessageBoxButtons.YesNo) == DialogResult.Yes)
+                    server.UseBackup("");
+                return;
+            }
+            string database = Clipboard.GetText().Trim().TrimEnd('/');
+            if (!Regex.IsMatch(database, @"^https://[a-z0-9.-]+\.(firebaseio\.com|firebasedatabase\.app)$"))
+            {
+                MessageBox.Show("Copy the address of your Firebase database first, then choose Internet backup again.\n\nThe README shows how to make a database.", Title);
+                return;
+            }
+            if (MessageBox.Show("Use this database as internet backup?\n\n" + database, Title, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            try
+            {
+                Relay.Check(database);
+                server.UseBackup(database);
+                MessageBox.Show("The internet backup is on.\n\nOn your phone, on your home Wi-Fi, open the chat page again and tap \"Use it away from home\".", Title);
+            }
+            catch (Exception e)
+            {
+                MessageBox.Show("The database refused a test message. Compare its address and rules with the README.\n\n" + e.Message, Title);
+            }
+        }
+
+        // PowerShell's own start-up code, a closed window and a finished connection are not needed again, so their memory goes back to Windows.
         static void ReleaseMemory()
         {
             using (Process self = Process.GetCurrentProcess()) SetProcessWorkingSetSize(self.Handle, (IntPtr)(-1), (IntPtr)(-1));
@@ -193,7 +230,9 @@ namespace TrayChat
 
         public void ShowStatus()
         {
-            Text = "TrayChat: " + (server.Problem ?? (server.Connected ? "phone connected" : "phone not connected"));
+            Relay backup = server.Backup;
+            Text = "TrayChat: " + (server.Problem ?? (server.Connected ? "phone connected" : backup == null ? "phone not connected"
+                : backup.Connected ? "using the internet backup" : "internet backup can't connect"));
             pairing.Visible = server.PairingOpen;
         }
 

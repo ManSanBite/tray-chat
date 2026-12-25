@@ -1,8 +1,10 @@
 # Checks what would hurt if it broke: pairing, delivery, photos, the 50-message limit and restarts.
 # Uses its own folder and a local-only port, so it never touches your real chat.
+# With the address of a Firebase database it also checks the internet backup there, in a room of its own.
+param([string]$Database)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Net.Http
-Add-Type -Path "$PSScriptRoot\Store.cs", "$PSScriptRoot\Server.cs" -ReferencedAssemblies System.Drawing
+Add-Type -Path "$PSScriptRoot\Store.cs", "$PSScriptRoot\Server.cs", "$PSScriptRoot\Relay.cs" -ReferencedAssemblies System.Drawing
 
 $folder = Join-Path ([IO.Path]::GetTempPath()) "TrayChat-test-$PID"
 $port = 18765
@@ -88,9 +90,32 @@ try {
     $newKey = Pair $server.OpenPairing()
     Check 'pairing again locks out the old phone' ((Send GET /events $null $key).StatusCode -eq 'Unauthorized' -and (Send GET "/photo/1" $null $newKey).StatusCode -eq 'NotFound')
 
+    # phone.html sealed this text with this secret, so it shows that the two halves still agree.
+    $relay = New-Object TrayChat.Relay 'http://127.0.0.1:1 AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw', $store, $null, $null
+    $byPhone = 'SNZMoHN8tbjIs0T4lZsItg.jqtoehbYnFSFJo7va3IrpCyHFP89AKLcp-i6XIlyewY.LRqRAVWxUJu0Xu9anA8_xqMTf6YjHeW-M2TMuhiS8Is'
+    Check 'the PC opens what the phone sealed' ($relay.Open('in/1', $byPhone) -ceq ('Sealed by the phone ' + [char]0xE9 + ' ' + [char]::ConvertFromUtf32(0x1F600)))
+    Check 'but not when it was moved or changed' ($null -eq $relay.Open('in/2', $byPhone) -and $null -eq $relay.Open('in/1', $byPhone.Replace('jqto', 'jqtp')))
+    Check 'the PC opens what it sealed itself' ($relay.Open('m/1', $relay.Seal('m/1', $tricky)) -ceq $tricky)
+
+    if ($Database) {
+        function Stored($path) { Invoke-RestMethod "$room$path.json" } # the word null when there is nothing
+        function Until($test) { foreach ($try in 1..100) { if (& $test) { return $true }; Start-Sleep -Milliseconds 100 }; $false }
+        [TrayChat.Relay]::Check($Database)
+        $server.UseBackup($Database)
+        $room = [TrayChat.Relay].GetField('room', 'NonPublic, Instance').GetValue($server.Backup)
+        Check 'the PC connects to the database' (Until { $server.Backup.Connected })
+        [void](Invoke-RestMethod "$room/in/1.json" -Method Put -Body "`"$($server.Backup.Seal('in/1', $tricky))`"")
+        Check 'a text left there by the phone arrives' (Until { $store.After(0)[-1].Text -ceq $tricky })
+        $id = $store.After(0)[-1].Id
+        Check 'and moves from waiting to sent' ((Until { (Stored "/m/$id") -ne 'null' }) -and (Stored '/in') -eq 'null')
+        $server.UseBackup('')
+        Check 'turning the backup off empties the database' (Until { (Stored '') -eq 'null' })
+    } else { 'skipped: the internet backup itself. Add -Database and the address of a Firebase database to check it.' }
+
     [IO.File]::WriteAllBytes("$folder\chat.dat", [byte[]](9, 9, 9, 9, 9))
     Check 'a damaged chat file is set aside, not deleted' ((New-Object TrayChat.Store $folder).After(0).Count -eq 0 -and (Test-Path "$folder-damaged-*\chat.dat"))
     'All checks passed.'
 } finally {
+    if ($room) { [void](Invoke-RestMethod "$room.json" -Method Delete) }
     Remove-Item "$folder*" -Recurse -Force -ErrorAction SilentlyContinue
 }

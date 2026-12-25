@@ -7,6 +7,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace TrayChat
@@ -17,18 +18,20 @@ namespace TrayChat
     {
         const int MaxRequests = 40, MaxTextBytes = 80000, MaxPhotoBytes = 100 * 1024 * 1024, PingEvery = 10000;
         const string CookieName = "traychat=";
+        const string AnyPage = "Access-Control-Allow-Origin: *\r\n"; // safe: browsers don't send the cookie along from other pages, so those need the key
 
         class Phone { public TcpClient Tcp; public long Last; }
 
         readonly Store store;
         readonly IPEndPoint endpoint;
         readonly byte[] page;
-        readonly string keyFile;
+        readonly string keyFile, backupFile;
         readonly List<Phone> phones = new List<Phone>();
         readonly object pairing = new object();
         Timer ping;
         volatile string keyHash;
         volatile string code;
+        volatile Relay backup;
         int wrongCodes, requests;
 
         public event Action Changed = delegate { };
@@ -36,6 +39,7 @@ namespace TrayChat
         public string Problem { get; private set; }
         public bool Paired { get { return keyHash != null; } }
         public bool PairingOpen { get { return code != null; } }
+        public Relay Backup { get { return backup; } } // null when it is off
 
         public Server(Store store, string folder, IPEndPoint endpoint, byte[] page)
         {
@@ -43,6 +47,7 @@ namespace TrayChat
             this.endpoint = endpoint;
             this.page = page;
             keyFile = Path.Combine(folder, "phone.key");
+            backupFile = Path.Combine(folder, "relay.txt");
             if (File.Exists(keyFile)) keyHash = File.ReadAllText(keyFile);
         }
 
@@ -51,6 +56,28 @@ namespace TrayChat
             store.Added += delegate { ThreadPool.QueueUserWorkItem(delegate { Push(false); }); };
             ping = new Timer(delegate { Push(true); }, null, PingEvery, PingEvery);
             new Thread(Listen) { IsBackground = true }.Start();
+            string setup = File.Exists(backupFile) ? File.ReadAllText(backupFile) : "";
+            if (Regex.IsMatch(setup, @"^https?://\S+ [\w-]{43}$")) StartBackup(setup);
+        }
+
+        // Each time with a new secret, so a phone that was paired before can't follow. An empty address turns the backup off.
+        public void UseBackup(string database)
+        {
+            lock (pairing)
+            {
+                string setup = database == "" ? "" : database + " " + Relay.NewSecret();
+                File.WriteAllText(backupFile, setup);
+                StartBackup(setup);
+            }
+            Disconnect(); // open pages come back within seconds and learn about the change
+        }
+
+        void StartBackup(string setup)
+        {
+            Relay old = backup;
+            backup = setup == "" ? null : new Relay(setup, store, Address, () => Changed());
+            if (old != null) old.Stop();
+            if (backup != null) backup.Start();
         }
 
         // The address to type on the phone, or null without a network.
@@ -94,17 +121,27 @@ namespace TrayChat
                 keyHash = Hash(key);
                 code = null;
             }
+            Disconnect(); // only the newest phone keeps access
+            if (backup != null) UseBackup(backup.Database);
+            return key;
+        }
+
+        void Disconnect()
+        {
             lock (phones)
             {
-                foreach (Phone old in phones) old.Tcp.Close(); // only the newest phone keeps access
+                foreach (Phone phone in phones) phone.Tcp.Close();
                 phones.Clear();
                 Connected = false;
             }
             Changed();
-            return key;
         }
 
-        bool Known(string key) { return keyHash != null && Hash(key) == keyHash; }
+        bool Known(string key)
+        {
+            Relay relay = backup;
+            return keyHash != null && (Hash(key) == keyHash || relay != null && Hash(key) == Hash(relay.Key));
+        }
 
         void Listen()
         {
@@ -170,13 +207,15 @@ namespace TrayChat
         {
             var input = new BufferedStream(net);
             string[] request = ReadLine(input).Split(' ');
-            string method = request[0], path = request[1], key = "";
+            string[] target = request[1].Split(new[] { '?' }, 2);
+            string method = request[0], path = target[0], query = target.Length > 1 ? target[1] : "";
+            string key = query; // the internet page has no cookie for this PC, so it adds its key to the address
             long length = 0;
             for (string line = ReadLine(input); line != ""; line = ReadLine(input))
             {
                 string[] header = line.Split(new[] { ':' }, 2);
                 if (header[0].Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) length = long.Parse(header[1]);
-                if (header[0].Equals("Cookie", StringComparison.OrdinalIgnoreCase))
+                if (query == "" && header[0].Equals("Cookie", StringComparison.OrdinalIgnoreCase))
                     foreach (string cookie in header[1].Split(';'))
                         if (cookie.Trim().StartsWith(CookieName)) key = cookie.Trim().Substring(CookieName.Length);
             }
@@ -191,14 +230,26 @@ namespace TrayChat
                 Reply(net, "200 OK", "text/plain", new byte[0], SetCookie(Pair(ReadText(input, length))));
                 return false;
             }
+            Relay relay = backup;
+            if (method == "GET" && path == "/hello" && relay != null)
+            {
+                // Proves to the internet page that this is its own PC, and not something else with the same address on another network.
+                Reply(net, "200 OK", "text/plain", Encoding.ASCII.GetBytes(relay.Sign("hello/" + query)), "");
+                return false;
+            }
             if (!Known(key))
             {
                 Reply(net, "401 Unauthorized", "text/plain", Encoding.ASCII.GetBytes("This phone isn't paired."), "");
                 return false;
             }
+            if (method == "GET" && path == "/away")
+            {
+                Reply(net, "200 OK", "text/plain", Encoding.ASCII.GetBytes(relay == null ? "" : relay.Setup), "Cache-Control: no-store\r\n");
+                return false;
+            }
             if (method == "GET" && path == "/events")
             {
-                Write(net, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+                Write(net, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n" + AnyPage + "\r\n");
                 lock (phones) phones.Add(new Phone { Tcp = tcp });
                 Push(false);
                 return true;
@@ -278,7 +329,7 @@ namespace TrayChat
             return false;
         }
 
-        static string Json(ChatMessage m)
+        public static string Json(ChatMessage m)
         {
             var json = new StringBuilder("{\"id\":" + m.Id + ",\"phone\":" + (m.FromPhone ? "true" : "false")
                 + ",\"w\":" + m.Width + ",\"h\":" + m.Height + ",\"text\":\"");
@@ -328,7 +379,7 @@ namespace TrayChat
         static string Head(string status, string type, long length, string headers)
         {
             return "HTTP/1.1 " + status + "\r\nContent-Type: " + type + "\r\nContent-Length: " + length
-                + "\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n" + headers + "\r\n";
+                + "\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n" + AnyPage + headers + "\r\n";
         }
 
         static void Write(Stream net, string text)
@@ -348,7 +399,7 @@ namespace TrayChat
             using (var sha = SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(key)));
         }
 
-        static byte[] RandomBytes(int count)
+        public static byte[] RandomBytes(int count)
         {
             var bytes = new byte[count];
             using (var random = RandomNumberGenerator.Create()) random.GetBytes(bytes);
